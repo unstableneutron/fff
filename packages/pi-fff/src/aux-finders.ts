@@ -17,6 +17,7 @@ export interface AuxOpts {
   frecencyDbPath?: string;
   historyDbPath?: string;
   enableFsRootScanning: boolean;
+  enableHomeDirScanning: boolean;
 }
 
 export class AuxFinderPool {
@@ -74,7 +75,7 @@ export class AuxFinderPool {
       frecencyDbPath: this.opts.frecencyDbPath,
       historyDbPath: this.opts.historyDbPath,
       aiMode: true,
-      enableHomeDirScanning: true,
+      enableHomeDirScanning: this.opts.enableHomeDirScanning,
       enableFsRootScanning: this.opts.enableFsRootScanning,
     });
     if (!result.ok)

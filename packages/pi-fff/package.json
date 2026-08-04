@@ -1,13 +1,13 @@
 {
-  "name": "@ff-labs/pi-fff",
+  "name": "@unstableneutron/pi-fff",
   "public": true,
-  "version": "0.6.0",
-  "description": "pi extension: FFF-powered fuzzy file and content search",
+  "version": "0.1.0",
+  "description": "pi extension: FFF-powered fuzzy file and content search (custom-contract fork: explicit literal flag, multi-pattern OR, hard scope filters, base_path output)",
   "type": "module",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/dmtrKovalenko/fff.git",
+    "url": "git+https://github.com/unstableneutron/fff.git",
     "directory": "packages/pi-fff"
   },
   "homepage": "https://github.com/dmtrKovalenko/fff/tree/main/packages/pi-fff",
@@ -40,8 +40,8 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@ff-labs/fff-bun": "*",
-    "@ff-labs/fff-node": "*"
+    "@ff-labs/fff-bun": "0.10.1",
+    "@ff-labs/fff-node": "0.10.1"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",

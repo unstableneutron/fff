@@ -38,7 +38,7 @@ const { AuxFinderPool } = await import("../src/aux-finders");
 
 function makePool() {
   created.length = 0;
-  return new AuxFinderPool({ enableFsRootScanning: false });
+  return new AuxFinderPool({ enableFsRootScanning: false, enableHomeDirScanning: false });
 }
 
 describe("AuxFinderPool covering reuse", () => {

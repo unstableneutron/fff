@@ -1,8 +1,9 @@
 /**
- * pi-fff: FFF-powered file search extension for pi
+ * pi-fff (custom-contract fork): FFF-powered file search extension for pi
  *
- * Overrides built-in `find` and `grep` tools with FFF and adds FFF-backed
- * @-mention autocomplete suggestions to the interactive editor.
+ * Registers `fff_find_files` and `fff_grep` with an explicit agent contract
+ * (required `literal`, multi-pattern OR, hard scope filters, base_path
+ * output) and adds FFF-backed @-mention autocomplete to the editor.
  */
 
 import nodePath from "node:path";
@@ -22,7 +23,7 @@ import type {
 } from "@ff-labs/fff-node";
 import { Type } from "@sinclair/typebox";
 import { AuxFinderPool, routePathConstraint } from "./aux-finders";
-import { buildQuery } from "./query";
+import { normalizeExcludes, normalizePathConstraint } from "./query";
 import { loadSdk, SCAN_TIMEOUT_MS } from "./sdk";
 
 export { SCAN_TIMEOUT_MS } from "./sdk";
@@ -36,30 +37,8 @@ const DEFAULT_FIND_LIMIT = 30;
 const GREP_MAX_LINE_LENGTH = 500;
 const MENTION_MAX_RESULTS = 20;
 
-type FffMode = "tools-and-ui" | "tools-only" | "override";
-
-const VALID_MODES: FffMode[] = ["tools-and-ui", "tools-only", "override"];
-
-interface ToolNames {
-  grep: string;
-  find: string;
-  multiGrep: string;
-}
-
-const FFF_TOOL_NAMES: ToolNames = {
-  grep: "ffgrep",
-  find: "fffind",
-  multiGrep: "fff-multi-grep",
-};
-const OVERRIDE_TOOL_NAMES: ToolNames = {
-  grep: "grep",
-  find: "find",
-  multiGrep: "multi_grep",
-};
-
-function resolveToolNames(mode: FffMode): ToolNames {
-  return mode === "override" ? OVERRIDE_TOOL_NAMES : FFF_TOOL_NAMES;
-}
+const GREP_TOOL_NAME = "fff_grep";
+const FIND_TOOL_NAME = "fff_find_files";
 
 // ---------------------------------------------------------------------------
 // Cursor store — simple bounded Map for pagination cursors
@@ -187,13 +166,11 @@ function formatGrepOutput(result: GrepResult): string {
   return lines.join("\n");
 }
 
-// Weak-match threshold is derived from the query length, matching the
-// scoring formula in crates/fff-core/src/score.rs: a perfect match scores
-// `len * 16`, so we treat anything below 50% of that as scattered fuzzy noise.
-// When the top score is weak, trim output to a small sample instead of dumping
-// the full limit worth of noise into the agent's context.
-const FIND_WEAK_SAMPLE_SIZE = 5;
-
+// Weak-match threshold is derived from the query length, following the
+// scoring formula in crates/fff-core/src/score.rs. Results below 50% of a
+// perfect score are flagged as scattered fuzzy noise. Unlike upstream, weak
+// results are NOT truncated — the caller's limit is honored and a notice is
+// attached instead, so the agent decides what to do with weak matches.
 function weakScoreThreshold(pattern: string): number {
   const perfect = pattern.length * 12;
   return Math.floor((perfect * 50) / 100);
@@ -225,8 +202,7 @@ function formatFindOutput(
   // fuzzy noise (query length-scaled threshold from score.rs).
   const topScore = result.scores[0]?.total ?? 0;
   const weak = topScore < weakScoreThreshold(pattern);
-  const effective = weak ? Math.min(FIND_WEAK_SAMPLE_SIZE, limit) : limit;
-  const shown = reordered.slice(0, effective);
+  const shown = reordered.slice(0, limit);
 
   return {
     output: shown
@@ -298,14 +274,6 @@ export default function fffExtension(pi: ExtensionAPI) {
   let finderPromise: Promise<FileFinderApi> | null = null;
   let activeCwd = process.cwd();
 
-  // Mode resolution: flag > env > default
-  let currentMode: FffMode =
-    (pi.getFlag("fff-mode") as FffMode) ??
-    (process.env.PI_FFF_MODE as FffMode) ??
-    "tools-and-ui";
-
-  const toolNames = resolveToolNames(currentMode);
-
   // DB path resolution: flag > env > undefined (use fff-node defaults)
   const frecencyDbPath =
     (pi.getFlag("fff-frecency-db") as string | undefined) ??
@@ -316,9 +284,9 @@ export default function fffExtension(pi: ExtensionAPI) {
     process.env.FFF_HISTORY_DB ??
     undefined;
 
-  // Root scanning opt-in: flag (boolean) > env ("1"/"true") > false.
-  // FFF refuses to init at / unless this is set. Home dir scanning is on by
-  // default for pi — launching pi from $HOME is a normal flow.
+  // Root/home scanning opt-in: flag (boolean) > env ("1"/"true") > false.
+  // FFF refuses to init at / or $HOME unless explicitly permitted. Indexing
+  // the whole home tree is a scope/privacy hazard, so it is opt-in here.
   function resolveBoolOpt(flagName: string, envName: string): boolean {
     const flag = pi.getFlag(flagName);
     if (typeof flag === "boolean") return flag;
@@ -330,23 +298,16 @@ export default function fffExtension(pi: ExtensionAPI) {
     "fff-enable-root-scan",
     "FFF_ENABLE_ROOT_SCAN",
   );
-
-  function getMode(): FffMode {
-    return currentMode;
-  }
-
-  function setMode(mode: FffMode): void {
-    currentMode = mode;
-  }
-
-  function shouldEnableMentions(): boolean {
-    return currentMode !== "tools-only";
-  }
+  const enableHomeDirScanning = resolveBoolOpt(
+    "fff-enable-home-scan",
+    "FFF_ENABLE_HOME_SCAN",
+  );
 
   let auxPool = new AuxFinderPool({
     frecencyDbPath,
     historyDbPath,
     enableFsRootScanning,
+    enableHomeDirScanning,
   });
 
   // in case cwd changes we need to figure this out
@@ -369,7 +330,7 @@ export default function fffExtension(pi: ExtensionAPI) {
         frecencyDbPath,
         historyDbPath,
         aiMode: true,
-        enableHomeDirScanning: true,
+        enableHomeDirScanning,
         enableFsRootScanning,
       });
 
@@ -399,13 +360,18 @@ export default function fffExtension(pi: ExtensionAPI) {
     }
   }
 
-  async function resolveFinderForPath(
-    pathParam: string | undefined,
-    pattern: string,
-    exclude: string | string[] | undefined,
-  ): Promise<{ finder: FileFinderApi; query: string; root: string } | null> {
-    const route = routePathConstraint(pathParam, activeCwd);
-    if (!route) return null;
+  // Resolve which finder serves a `within` scope. External paths (absolute,
+  // ~/, ../) route to an aux finder; workspace-relative paths stay on the
+  // main finder. Returns the finder, its root (for base_path output), and the
+  // path constraint rebased to that root.
+  async function resolveScope(
+    within: string | undefined,
+  ): Promise<{ finder: FileFinderApi; root: string; pathConstraint?: string }> {
+    const route = routePathConstraint(within, activeCwd);
+    if (!route) {
+      const finder = await ensureFinder(activeCwd);
+      return { finder, root: activeCwd, pathConstraint: within };
+    }
     const aux = await auxPool.acquire(route.root);
     // A broader covering picker may have been reused; rebase the suffix so the
     // constraint stays relative to the picker's actual root.
@@ -413,8 +379,39 @@ export default function fffExtension(pi: ExtensionAPI) {
       .relative(aux.root, route.root)
       .replaceAll(nodePath.sep, "/");
     const suffix = [rebase, route.suffix].filter(Boolean).join("/");
-    const query = buildQuery(suffix || undefined, pattern, exclude, aux.root);
-    return { finder: aux.finder, query, root: aux.root };
+    return {
+      finder: aux.finder,
+      root: aux.root,
+      pathConstraint: suffix || undefined,
+    };
+  }
+
+  // Build the constraint token list shared by grep and find: within-suffix,
+  // glob, extensions, and exclude_paths all become fff query-parser tokens.
+  function buildConstraintTokens(
+    params: {
+      pathConstraint?: string;
+      glob?: string;
+      extensions?: string[];
+      exclude_paths?: string[];
+    },
+    cwd: string,
+  ): string[] {
+    const tokens: string[] = [];
+    if (params.pathConstraint) {
+      const c = normalizePathConstraint(params.pathConstraint, cwd);
+      if (c) tokens.push(c);
+    }
+    if (params.glob) {
+      const g = normalizePathConstraint(params.glob, cwd);
+      if (g) tokens.push(g);
+    }
+    if (params.extensions && params.extensions.length > 0) {
+      const exts = params.extensions.map((e) => e.replace(/^\./, ""));
+      tokens.push(exts.length === 1 ? `*.${exts[0]}` : `*.{${exts.join(",")}}`);
+    }
+    tokens.push(...normalizeExcludes(params.exclude_paths, cwd));
+    return tokens;
   }
 
   async function getMentionItems(
@@ -462,18 +459,16 @@ export default function fffExtension(pi: ExtensionAPI) {
 
       return {
         async getSuggestions(lines, cursorLine, cursorCol, options) {
-          if (shouldEnableMentions()) {
-            try {
-              const mentionResult = await mentionProvider.getSuggestions(
-                lines,
-                cursorLine,
-                cursorCol,
-                options,
-              );
-              if (mentionResult) return mentionResult;
-            } catch {
-              // Delegate when FFF lookup is unavailable.
-            }
+          try {
+            const mentionResult = await mentionProvider.getSuggestions(
+              lines,
+              cursorLine,
+              cursorCol,
+              options,
+            );
+            if (mentionResult) return mentionResult;
+          } catch {
+            // Delegate when FFF lookup is unavailable.
           }
 
           return current.getSuggestions(lines, cursorLine, cursorCol, options);
@@ -502,11 +497,6 @@ export default function fffExtension(pi: ExtensionAPI) {
 
   // --- Flags / lifecycle ---
 
-  pi.registerFlag("fff-mode", {
-    description: "FFF mode: tools-and-ui | tools-only | override",
-    type: "string",
-  });
-
   pi.registerFlag("fff-frecency-db", {
     description:
       "Path to the frecency database (overrides FFF_FRECENCY_DB env)",
@@ -525,33 +515,15 @@ export default function fffExtension(pi: ExtensionAPI) {
     type: "boolean",
   });
 
+  pi.registerFlag("fff-enable-home-scan", {
+    description:
+      "Allow indexing when the search root is the home directory (also: FFF_ENABLE_HOME_SCAN env)",
+    type: "boolean",
+  });
+
   pi.on("session_start", async (_event, ctx) => {
     try {
       activeCwd = ctx.cwd;
-
-      // Restore persisted mode from session entries. This handles session
-      // resume after process restart where env vars are lost, and ensures
-      // the env var is set for the next /reload in the same session.
-      const entries = ctx.sessionManager?.getEntries();
-      if (entries) {
-        const modeEntry = [...entries]
-          .reverse()
-          .find(
-            (e: { type: string; customType?: string }) =>
-              e.type === "custom" && e.customType === "fff-mode",
-          );
-        if (
-          modeEntry &&
-          typeof (modeEntry as any).data?.mode === "string" &&
-          VALID_MODES.includes((modeEntry as any).data.mode as FffMode)
-        ) {
-          const restored = (modeEntry as any).data.mode as FffMode;
-          if (restored !== currentMode) {
-            currentMode = restored;
-          }
-        }
-      }
-
       registerAutocompleteProvider(ctx);
       await ensureFinder(activeCwd);
     } catch (e: unknown) {
@@ -600,31 +572,48 @@ export default function fffExtension(pi: ExtensionAPI) {
     return text;
   };
 
-  // --- grep tool ---
+  // --- fff_grep tool ---
 
   const grepSchema = Type.Object({
-    pattern: Type.String({
-      description: "Search pattern (literal text or regex)",
+    patterns: Type.Array(Type.String(), {
+      minItems: 1,
+      description:
+        "One or more search patterns. Multiple patterns use OR semantics (a line matches if it contains any pattern). Include naming variants (snake_case/camelCase/PascalCase) in one call.",
     }),
-    path: Type.Optional(
+    literal: Type.Boolean({
+      description:
+        "Required. true = match patterns as literal text (safe for code, quotes, whitespace, and regex metacharacters like . [ ] ( ) ? + *). false = patterns are regex (anchors, classes, quantifiers, alternation). This tool never guesses; set it explicitly.",
+    }),
+    within: Type.Optional(
       Type.String({
         description:
-          "Path constraint. Directory prefix (src/ or src/foo/), bare filename with extension (main.rs), or glob (*.ts, src/**/*.cc, {src,lib}/**). Applied to the full repo-relative path. Absolute, ~/, and ../ paths outside the workspace are also supported and searched with a separate index.",
+          "Scope to search. Workspace-relative directory prefix (src/ or src/foo/), or an absolute, ~/, or ../ path outside the workspace (searched with a separate index).",
       }),
     ),
-    exclude: Type.Optional(
-      Type.Union([Type.String(), Type.Array(Type.String())], {
+    glob: Type.Optional(
+      Type.String({
         description:
-          "Exclude paths (comma/space-separated or array). Same syntax as path: directory prefix ('test/'), filename with extension ('config.json'), or glob ('*.min.js', '**/*.{rs,go}'). A leading '!' is optional and ignored — both 'test/' and '!test/' work. Example: 'test/,*.min.js,!vendor/'.",
+          "Glob filter applied to the full relative path, e.g. '*.ts', 'src/**/*.cc', '{src,lib}/**'.",
       }),
     ),
-    caseSensitive: Type.Optional(
+    case_sensitive: Type.Optional(
       Type.Boolean({
         description:
-          "Force case-sensitive matching. Default uses smart-case (case-insensitive when pattern is all lowercase).",
+          "Force case-sensitive matching. Default is smart-case (case-insensitive when patterns are all lowercase).",
       }),
     ),
-    context: Type.Optional(
+    extensions: Type.Optional(
+      Type.Array(Type.String(), {
+        description: "File extensions to include, e.g. ['ts','tsx'].",
+      }),
+    ),
+    exclude_paths: Type.Optional(
+      Type.Array(Type.String(), {
+        description:
+          "Paths to exclude: directory prefix ('test/'), filename ('config.json'), or glob ('*.min.js').",
+      }),
+    ),
+    context_lines: Type.Optional(
       Type.Number({ description: "Context lines before+after each match" }),
     ),
     limit: Type.Optional(
@@ -637,15 +626,26 @@ export default function fffExtension(pi: ExtensionAPI) {
     ),
   });
 
+  // Wildcard-only regex ('.*' etc.) matches everything; reject with guidance
+  // instead of wasting a search. Only meaningful in regex mode — a literal
+  // '.*' is a real two-character search string.
+  function isWildcardOnlyRegex(pattern: string): boolean {
+    const p = pattern.trim();
+    return /^(?:[.^$]*(?:[.][*+?]|\*|\+)[.^$]*|[.^$\s]*|\.\*\??|\.\*[+?]?|\.\+\??|\.|\*|\?)$/.test(
+      p,
+    );
+  }
+
   pi.registerTool({
-    name: toolNames.grep,
-    label: toolNames.grep,
-    description: `Grep file contents. Smart-case, auto-detects regex vs literal, git-aware. Results are ranked by frecency (most-accessed files first); matches within a file stay in source order. Default limit ${DEFAULT_GREP_LIMIT}.`,
+    name: GREP_TOOL_NAME,
+    label: GREP_TOOL_NAME,
+    description: `Search file contents (content → ${GREP_TOOL_NAME}, filenames → ${FIND_TOOL_NAME}). \`literal\` is REQUIRED: literal=true for identifiers, code fragments, or any string with punctuation/whitespace where regex interpretation is unwanted; literal=false only when you need regex features. Multiple patterns = OR. Results are ranked by frecency (most-accessed files first); matches within a file stay in source order. Output starts with a base_path header; paths are relative to it. Default limit ${DEFAULT_GREP_LIMIT}.`,
     promptSnippet: "Grep contents",
     promptGuidelines: [
-      "Prefer bare identifiers as patterns. Literal queries are most efficient.",
-      "Use path for include ('src/', '*.ts') and exclude for noise ('test/,*.min.js').",
-      "caseSensitive: true when you need exact case (smart-case otherwise).",
+      "Content search → fff_grep. Filename/path search → fff_find_files.",
+      "Set literal:true for identifiers and code fragments; literal:false only for real regex.",
+      "Use patterns array for naming variants: ['ActorAuth','actor_auth','actorAuth'].",
+      "Use within/glob to scope and exclude_paths to cut noise ('test/','*.min.js').",
       "After 1-2 greps, read the top match instead of more greps.",
     ],
     parameters: grepSchema,
@@ -653,92 +653,86 @@ export default function fffExtension(pi: ExtensionAPI) {
     async execute(_toolCallId, params, signal) {
       if (signal?.aborted) throw new Error("Operation aborted");
 
-      const pattern = params.pattern;
-      const aux = await resolveFinderForPath(
-        params.path,
-        pattern,
-        params.exclude,
-      );
-
-      const picker = aux ? aux.finder : await ensureFinder(activeCwd);
-      const effectiveLimit = Math.max(1, params.limit ?? DEFAULT_GREP_LIMIT);
-      const query = aux
-        ? aux.query
-        : buildQuery(params.path, pattern, params.exclude, activeCwd);
-
-      // Auto-detect: regex if the pattern has regex metacharacters AND parses
-      // as a valid regex, otherwise plain literal. The fuzzy fallback below
-      // only kicks in for plain mode — regex queries are intentional.
-      const hasRegexSyntax =
-        pattern !== pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
-      let mode: GrepMode = hasRegexSyntax ? "regex" : "plain";
-      if (mode === "regex") {
-        try {
-          new RegExp(pattern);
-        } catch {
-          mode = "plain";
-        }
-      }
-
-      // Guard: the agent keeps calling grep with '.*' or similar wildcard-only regex
-      // to try to read a whole file. That's not what grep is for — return a terse error
-      // steering them to a real pattern, preventing dozens of wasted retries.
-      const p = pattern.trim();
-      const isWildcardOnly =
-        hasRegexSyntax &&
-        /^(?:[.^$]*(?:[.][*+?]|\*|\+)[.^$]*|[.^$\s]*|\.\*\??|\.\*[+?]?|\.\+\??|\.|\*|\?)$/.test(
-          p,
+      const patterns = params.patterns ?? [];
+      if (patterns.length === 0)
+        throw new Error("patterns array must have at least 1 element");
+      if (typeof params.literal !== "boolean")
+        throw new Error(
+          "literal is required: true for literal text, false for regex",
         );
 
-      if (isWildcardOnly) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: `Pattern '${params.pattern}' matches everything — grep needs a concrete substring or identifier. Example: \`pattern: 'MyClass'\` or \`pattern: 'export function'\`.`,
-            },
-          ],
-          details: { totalMatched: 0, totalFiles: 0 },
-        };
-      }
-
-      // caseSensitive override flips smartCase off; omitting it keeps smart-case
-      // (case-insensitive when pattern is all lowercase).
-      const smartCase = params.caseSensitive !== true;
-
-      const grepResult = picker.grep(query, {
-        mode,
-        smartCase,
-        maxMatchesPerFile: Math.min(effectiveLimit, 50),
-        cursor: (params.cursor ? getCursor(params.cursor) : null) ?? null,
-        beforeContext: params.context ?? 0,
-        afterContext: params.context ?? 0,
-        classifyDefinitions: true,
-      });
-
-      if (!grepResult.ok) throw new Error(grepResult.error);
-
-      let result = grepResult.value;
-      let fuzzyNotice: string | null = null;
-
-      // automatic fuzzy fallback allows to broad the queries and find different cases
-      if (result.items.length === 0 && !params.cursor && mode !== "regex") {
-        const fuzzy = picker.grep(pattern, {
-          mode: "fuzzy",
-          smartCase,
-          maxMatchesPerFile: Math.min(effectiveLimit, 50),
-          cursor: null,
-          beforeContext: 0,
-          afterContext: 0,
-          classifyDefinitions: true,
-        });
-
-        if (fuzzy.ok && fuzzy.value.items.length > 0) {
-          fuzzyNotice = `0 exact matches. Maybe you meant this?`;
-          result = fuzzy.value;
+      if (!params.literal) {
+        const wildcardOnly = patterns.find((p) => isWildcardOnlyRegex(p));
+        if (wildcardOnly !== undefined) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Pattern '${wildcardOnly}' matches everything — grep needs a concrete substring or identifier. Example: patterns: ['MyClass'] with literal: true.`,
+              },
+            ],
+            details: { totalMatched: 0, totalFiles: 0 },
+          };
         }
       }
+
+      const scope = await resolveScope(params.within);
+      const tokens = buildConstraintTokens(
+        {
+          pathConstraint: scope.pathConstraint,
+          glob: params.glob,
+          extensions: params.extensions,
+          exclude_paths: params.exclude_paths,
+        },
+        scope.root,
+      );
+
+      const effectiveLimit = Math.max(1, params.limit ?? DEFAULT_GREP_LIMIT);
+      // smart-case unless the caller forces exact case
+      const smartCase = params.case_sensitive !== true;
+      const cursor = (params.cursor ? getCursor(params.cursor) : null) ?? null;
+
+      let grepResult: ReturnType<FileFinderApi["grep"]>;
+      if (params.literal) {
+        // Literal mode always uses multiGrep: patterns travel out-of-band as
+        // an array, so literal text with spaces/punctuation can never be
+        // reinterpreted by the query parser or as regex syntax.
+        grepResult = scope.finder.multiGrep({
+          patterns,
+          constraints: tokens.length > 0 ? tokens.join(" ") : undefined,
+          maxMatchesPerFile: Math.min(effectiveLimit, 50),
+          smartCase,
+          cursor,
+          beforeContext: params.context_lines ?? 0,
+          afterContext: params.context_lines ?? 0,
+        });
+      } else {
+        // Regex mode: OR-combine multiple patterns via alternation.
+        const regex =
+          patterns.length === 1
+            ? patterns[0]
+            : patterns.map((p) => `(?:${p})`).join("|");
+        try {
+          new RegExp(regex);
+        } catch (e) {
+          throw new Error(
+            `Invalid regex: ${e instanceof Error ? e.message : String(e)}. Use literal: true to search for this text literally.`,
+          );
+        }
+        const query = [...tokens, regex].join(" ");
+        grepResult = scope.finder.grep(query, {
+          mode: "regex" satisfies GrepMode,
+          smartCase,
+          maxMatchesPerFile: Math.min(effectiveLimit, 50),
+          cursor,
+          beforeContext: params.context_lines ?? 0,
+          afterContext: params.context_lines ?? 0,
+          classifyDefinitions: true,
+        });
+      }
+
+      if (!grepResult.ok) throw new Error(grepResult.error);
+      const result = grepResult.value;
 
       let output = formatGrepOutput(result);
       const notices: string[] = [];
@@ -747,14 +741,19 @@ export default function fffExtension(pi: ExtensionAPI) {
           `Invalid regex: ${result.regexFallbackError}, used literal match`,
         );
       }
-      if (result.nextCursor) {
+      if (result.items.length === 0 && !params.cursor) {
+        // Hard-filter contract: never silently broaden the search. Tell the
+        // agent how to broaden it instead.
         notices.push(
-          `Continue with cursor="${storeCursor(result.nextCursor)}"`,
+          "0 matches. Options: broaden scope (drop within/glob/exclude_paths), try naming variants in patterns, or use fff_find_files for fuzzy filename search",
         );
+      }
+      if (result.nextCursor) {
+        notices.push(`Continue with cursor="${storeCursor(result.nextCursor)}"`);
       }
 
       if (notices.length > 0) output += `\n\n[${notices.join(". ")}]`;
-      if (fuzzyNotice) output = `[${fuzzyNotice}]\n${output}`;
+      output = `base_path: ${scope.root}\n\n${output}`;
 
       return {
         content: [{ type: "text", text: output }],
@@ -768,13 +767,16 @@ export default function fffExtension(pi: ExtensionAPI) {
     renderCall(args, theme, context) {
       const text =
         (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
-      const pattern = args?.pattern ?? "";
-      const path = args?.path ?? ".";
+      const patterns = (args?.patterns ?? []) as string[];
+      const shown = patterns.map((p: string) => `"${p}"`).join(", ");
       let content =
-        theme.fg("toolTitle", theme.bold(toolNames.grep)) +
+        theme.fg("toolTitle", theme.bold(GREP_TOOL_NAME)) +
         " " +
-        theme.fg("accent", `/${pattern}/`) +
-        theme.fg("toolOutput", ` in ${path}`);
+        theme.fg("accent", shown) +
+        theme.fg("muted", args?.literal === false ? " (regex)" : "");
+      if (args?.within)
+        content += theme.fg("toolOutput", ` in ${args.within}`);
+      if (args?.glob) content += theme.fg("toolOutput", ` glob ${args.glob}`);
       if (args?.limit !== undefined)
         content += theme.fg("toolOutput", ` limit ${args.limit}`);
       if (args?.cursor) content += theme.fg("muted", ` (page)`);
@@ -787,23 +789,35 @@ export default function fffExtension(pi: ExtensionAPI) {
     },
   });
 
-  // --- find tool ---
+  // --- fff_find_files tool ---
 
   const findSchema = Type.Object({
-    pattern: Type.String({
+    query: Type.String({
+      minLength: 1,
       description:
-        "Fuzzy filename search and glob search. Frecency-ranked, git-aware. Multi-word = narrower (AND) not bound to order, use for multi word related concept search. Prefer this over ls/find/bash as the first exploration step whenever the user names a concept, feature, or symbol — it surfaces the relevant files in one call. Only use ls/read on a directory when you specifically need the alphabetical layout of an unknown repo, or when a concept search returned nothing.",
+        "Fuzzy query matched against the whole relative path, not just the filename. Multi-word = narrower (AND, order-free). Use short concept terms; use glob for exact shapes.",
     }),
-    path: Type.Optional(
+    within: Type.Optional(
       Type.String({
         description:
-          "Path constraint. Directory prefix (src/ or src/foo/), bare filename with extension (main.rs), or glob (*.ts, src/**/*.cc, {src,lib}/**). Applied to the full repo-relative path. Absolute, ~/, and ../ paths outside the workspace are also supported and searched with a separate index.",
+          "Scope to search. Workspace-relative directory prefix (src/ or src/foo/), or an absolute, ~/, or ../ path outside the workspace (searched with a separate index).",
       }),
     ),
-    exclude: Type.Optional(
-      Type.Union([Type.String(), Type.Array(Type.String())], {
+    glob: Type.Optional(
+      Type.String({
         description:
-          "Exclude paths (comma/space-separated or array). Same syntax as path: directory prefix ('test/'), filename with extension ('config.json'), or glob ('*.min.js', '**/*.{rs,go}'). A leading '!' is optional and ignored — both 'test/' and '!test/' work. Example: 'test/,*.min.js,!vendor/'.",
+          "Glob filter applied to the full relative path, e.g. '**/profile.h', 'src/**/*.ts'.",
+      }),
+    ),
+    extensions: Type.Optional(
+      Type.Array(Type.String(), {
+        description: "File extensions to include, e.g. ['ts','tsx'].",
+      }),
+    ),
+    exclude_paths: Type.Optional(
+      Type.Array(Type.String(), {
+        description:
+          "Paths to exclude: directory prefix ('test/'), filename ('config.json'), or glob ('*.min.js').",
       }),
     ),
     limit: Type.Optional(
@@ -817,17 +831,16 @@ export default function fffExtension(pi: ExtensionAPI) {
   });
 
   pi.registerTool({
-    name: toolNames.find,
-    label: toolNames.find,
-    description: `Fuzzy path search and glob search. Matches against the whole repo-relative path, not just the filename. Frecency-ranked, git-aware. Multi-word = narrower (AND). Default limit ${DEFAULT_FIND_LIMIT}.`,
+    name: FIND_TOOL_NAME,
+    label: FIND_TOOL_NAME,
+    description: `Fuzzy file search by name/path (filenames → ${FIND_TOOL_NAME}, content → ${GREP_TOOL_NAME}). Matches against the whole relative path. Frecency-ranked, git-aware. Prefer this over ls/find/bash as the first exploration step when the user names a concept, feature, or symbol. Output starts with a base_path header; paths are relative to it. Default limit ${DEFAULT_FIND_LIMIT}.`,
     promptSnippet: "Find files by path or glob",
     promptGuidelines: [
-      "Matches the WHOLE path, not just the filename — `profile` hits `chrome/browser/profiles/x.cc` too.",
-      "Keep queries to 1-2 terms; extra words narrow.",
-      "Use for paths, not content. Use grep for content.",
-      "For exact path matches use a glob in `path` — e.g. path: '**/profile.h' for exact filename, or path: 'src/**/profile.h' scoped to a subtree. Bare patterns are fuzzy.",
-      "To list everything inside a directory, pass path: 'dir/**' with an empty or wildcard pattern instead of using pattern alone.",
-      "Use exclude: 'test/,*.min.js' to cut noise in large repos.",
+      "Filename/path search → fff_find_files. Content search → fff_grep.",
+      "Matches the WHOLE path — `profile` hits `chrome/browser/profiles/x.cc` too.",
+      "Keep queries to 1-2 terms; extra words narrow (AND).",
+      "For exact filenames use glob — e.g. glob: '**/profile.h'. Bare queries are fuzzy.",
+      "Use exclude_paths: ['test/','*.min.js'] to cut noise in large repos.",
     ],
     parameters: findSchema,
 
@@ -836,36 +849,47 @@ export default function fffExtension(pi: ExtensionAPI) {
 
       // if resumed we use the same picker as before
       const resumed = params.cursor ? getFindCursor(params.cursor) : undefined;
-      const aux = resumed
-        ? resumed.auxRoot
-          ? {
-              finder: (await auxPool.acquire(resumed.auxRoot, { exact: true }))
-                .finder,
-              root: resumed.auxRoot,
-            }
-          : null
-        : await resolveFinderForPath(
-            params.path,
-            params.pattern,
-            params.exclude,
-          );
 
-      const picker = aux ? aux.finder : await ensureFinder(activeCwd);
+      let finder: FileFinderApi;
+      let root: string;
+      let query: string;
+      let pattern: string;
+
+      if (resumed) {
+        if (resumed.auxRoot) {
+          const aux = await auxPool.acquire(resumed.auxRoot, { exact: true });
+          finder = aux.finder;
+          root = resumed.auxRoot;
+        } else {
+          finder = await ensureFinder(activeCwd);
+          root = activeCwd;
+        }
+        query = resumed.query;
+        pattern = resumed.pattern;
+      } else {
+        const scope = await resolveScope(params.within);
+        finder = scope.finder;
+        root = scope.root;
+        const tokens = buildConstraintTokens(
+          {
+            pathConstraint: scope.pathConstraint,
+            glob: params.glob,
+            extensions: params.extensions,
+            exclude_paths: params.exclude_paths,
+          },
+          scope.root,
+        );
+        pattern = params.query;
+        query = [...tokens, pattern].join(" ");
+      }
+
       const effectiveLimit = resumed
         ? resumed.pageSize
         : Math.max(1, params.limit ?? DEFAULT_FIND_LIMIT);
-
-      const query = resumed
-        ? resumed.query
-        : aux && "query" in aux
-          ? (aux as { query: string }).query
-          : buildQuery(params.path, params.pattern, params.exclude, activeCwd);
-
-      const pattern = resumed ? resumed.pattern : params.pattern;
       const pageIndex = resumed?.nextPageIndex ?? 0;
-      const auxRoot = resumed?.auxRoot ?? aux?.root;
+      const auxRoot = resumed ? resumed.auxRoot : root === activeCwd ? undefined : root;
 
-      const searchResult = picker.fileSearch(query, {
+      const searchResult = finder.fileSearch(query, {
         pageIndex,
         pageSize: effectiveLimit,
       });
@@ -886,10 +910,10 @@ export default function fffExtension(pi: ExtensionAPI) {
       const notices: string[] = [];
       if (formatted.weak && formatted.shownCount > 0)
         notices.push(
-          `Query "${pattern}" produced only weak scattered fuzzy matches. Output capped at ${formatted.shownCount}/${result.totalMatched}.`,
+          `Weak fuzzy matches — treat as hints, not answers. Narrow the query or add glob/within to confirm`,
         );
 
-      if (!formatted.weak && hasMore) {
+      if (hasMore) {
         const remaining = result.totalMatched - shownSoFar;
         const cursorId = storeFindCursor({
           query,
@@ -904,6 +928,8 @@ export default function fffExtension(pi: ExtensionAPI) {
       }
 
       if (notices.length > 0) output += `\n\n[${notices.join(". ")}]`;
+      output = `base_path: ${root}\n\n${output}`;
+
       return {
         content: [{ type: "text", text: output }],
         details: {
@@ -918,13 +944,14 @@ export default function fffExtension(pi: ExtensionAPI) {
     renderCall(args, theme, context) {
       const text =
         (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
-      const pattern = args?.pattern ?? "";
-      const path = args?.path ?? ".";
+      const query = args?.query ?? "";
       let content =
-        theme.fg("toolTitle", theme.bold(toolNames.find)) +
+        theme.fg("toolTitle", theme.bold(FIND_TOOL_NAME)) +
         " " +
-        theme.fg("accent", pattern) +
-        theme.fg("toolOutput", ` in ${path}`);
+        theme.fg("accent", query);
+      if (args?.within)
+        content += theme.fg("toolOutput", ` in ${args.within}`);
+      if (args?.glob) content += theme.fg("toolOutput", ` glob ${args.glob}`);
       if (args?.limit !== undefined)
         content += theme.fg("toolOutput", ` (limit ${args.limit})`);
       if (args?.cursor) content += theme.fg("muted", ` (page)`);
@@ -937,145 +964,7 @@ export default function fffExtension(pi: ExtensionAPI) {
     },
   });
 
-  // --- multi_grep tool ---
-  // My latest tests are showing that the multi grep tool is only harmful, trying to get rid of it
-  const enableMultiGrep = process.env.PI_FFF_MULTIGREP === "1";
-
-  if (enableMultiGrep) {
-    const multiGrepSchema = Type.Object({
-      patterns: Type.Array(Type.String(), {
-        description:
-          "Literal patterns (OR). Include snake_case/camelCase/PascalCase variants.",
-      }),
-      constraints: Type.Optional(
-        Type.String({ description: "File filter, e.g. '*.{ts,tsx} !test/'" }),
-      ),
-      context: Type.Optional(
-        Type.Number({ description: "Context lines before+after" }),
-      ),
-      limit: Type.Optional(
-        Type.Number({
-          description: `Max matches (default ${DEFAULT_GREP_LIMIT})`,
-        }),
-      ),
-      cursor: Type.Optional(Type.String({ description: "Pagination cursor" })),
-    });
-
-    pi.registerTool({
-      name: toolNames.multiGrep,
-      label: toolNames.multiGrep,
-      description:
-        "Search file contents for ANY of multiple literal patterns (OR, SIMD Aho-Corasick). Faster than regex alternation.",
-      promptSnippet: "Multi-pattern OR content search",
-      promptGuidelines: [
-        "Use when searching for several identifiers at once.",
-        "Include all naming-convention variants (snake/camel/Pascal).",
-        "Patterns are literal. Use constraints for file filters.",
-      ],
-      parameters: multiGrepSchema,
-
-      async execute(_toolCallId, params, signal) {
-        if (signal?.aborted) throw new Error("Operation aborted");
-        if (!params.patterns?.length)
-          throw new Error("patterns array must have at least 1 element");
-
-        const f = await ensureFinder(activeCwd);
-        const effectiveLimit = Math.max(1, params.limit ?? DEFAULT_GREP_LIMIT);
-
-        const grepResult = f.multiGrep({
-          patterns: params.patterns,
-          constraints: params.constraints,
-          maxMatchesPerFile: Math.min(effectiveLimit, 50),
-          smartCase: true,
-          cursor: (params.cursor ? getCursor(params.cursor) : null) ?? null,
-          beforeContext: params.context ?? 0,
-          afterContext: params.context ?? 0,
-        });
-
-        if (!grepResult.ok) throw new Error(grepResult.error);
-
-        const result = grepResult.value;
-        let output = formatGrepOutput(result);
-
-        const notices: string[] = [];
-        if (result.items.length >= effectiveLimit)
-          notices.push(`${effectiveLimit}+ matches (refine patterns)`);
-        if (result.nextCursor)
-          notices.push(
-            `More available. cursor="${storeCursor(result.nextCursor)}" to continue`,
-          );
-
-        if (notices.length > 0) output += `\n\n[${notices.join(". ")}]`;
-
-        return {
-          content: [{ type: "text", text: output }],
-          details: {
-            totalMatched: result.totalMatched,
-            totalFiles: result.totalFiles,
-            patterns: params.patterns,
-          },
-        };
-      },
-
-      renderCall(args, theme, context) {
-        const text =
-          (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
-        const patterns = args?.patterns ?? [];
-        const constraints = args?.constraints;
-        let content =
-          theme.fg("toolTitle", theme.bold(toolNames.multiGrep)) +
-          " " +
-          theme.fg("accent", patterns.map((p: string) => `"${p}"`).join(", "));
-        if (constraints) content += theme.fg("toolOutput", ` (${constraints})`);
-        if (args?.cursor) content += theme.fg("muted", ` (page)`);
-        text.setText(content);
-        return text;
-      },
-
-      renderResult(result, options, theme, context) {
-        return renderTextResult(result, options, theme, context, 15);
-      },
-    });
-  } // end if (enableMultiGrep)
-
   // --- commands ---
-
-  pi.registerCommand("fff-mode", {
-    description:
-      "Show or set FFF mode: /fff-mode [tools-and-ui | tools-only | override]",
-    handler: async (args, ctx) => {
-      const arg = (args || "").trim();
-
-      // No args - show current mode
-      if (!arg) {
-        const mode = getMode();
-        const flag = pi.getFlag("fff-mode") ?? "unset";
-        ctx.ui.notify(`Current mode: '${mode}' (flag: ${flag})`, "info");
-        return;
-      }
-
-      // Validate and set mode
-      if (!VALID_MODES.includes(arg as FffMode)) {
-        ctx.ui.notify(
-          `Usage: /fff-mode [${VALID_MODES.join(" | ")}]`,
-          "warning",
-        );
-        return;
-      }
-
-      const newMode = arg as FffMode;
-      const oldMode = getMode();
-      setMode(newMode);
-
-      pi.appendEntry("fff-mode", { mode: newMode });
-
-      const note =
-        (oldMode === "override") !== (newMode === "override")
-          ? " (tool name change requires /reload)"
-          : "";
-      ctx.ui.notify(`Mode changed: '${oldMode}' → '${newMode}'${note}`, "info");
-    },
-  });
 
   pi.registerCommand("fff-health", {
     description: "Show FFF file finder health and status",
@@ -1093,7 +982,6 @@ export default function fffExtension(pi: ExtensionAPI) {
 
       const lines = [
         `FFF v${health.value.version}`,
-        `Mode: ${getMode()}`,
         `Git: ${health.value.git.repositoryFound ? `yes (${health.value.git.workdir ?? "unknown"})` : "no"}`,
         `Picker: ${health.value.filePicker.initialized ? `${health.value.filePicker.indexedFiles ?? 0} files` : "not initialized"}`,
         `Frecency: ${health.value.frecency.initialized ? "active" : "disabled"}`,
